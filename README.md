@@ -21,6 +21,13 @@ pfa-ldap-auth --db-dsn "keycloak:changeme@tcp(localhost:3306)/postfixadmin" --ba
 
 The base-dn argument can be any arbitrary base DN. Use the `--help` argument to show all CLI options. To run this on a server, take a look at the [pfa-ldap.service](./pfa-ldap.service) file.
 
+Command line arguments are visible to all local users (`ps`, `systemctl show`). To keep the database password out of them, omit `--db-dsn` and pass the DSN in the `PFA_LDAP_DB_DSN` environment variable instead, for example with a systemd `EnvironmentFile` that only root can read:
+
+```
+# /etc/default/pfa-ldap (root:root, 0600)
+PFA_LDAP_DB_DSN=keycloak:changeme@tcp(localhost:3306)/postfixadmin
+```
+
 ### Domain Based LDAP Authentication
 
 Additionally, it is possible to configure LDAP authentication back ends for mail domains. The user will be searched with the mail attribute and the found DN + mail password used for a BIND. If the bind succeeds, the user is logged in. If the LDAP bind fails (wrong credentials, user not found, or upstream error), the daemon transparently falls back to SQL authentication, so locally-managed mailboxes continue to work alongside LDAP-backed ones for the same domain. To require LDAP for a domain and skip the SQL retry, set `disable-sql-fallback: true` in the domain's config file. To configure LDAP for a domain, create a config file `/etc/pfa-ldap.d/example.com.yaml`:

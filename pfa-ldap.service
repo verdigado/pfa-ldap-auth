@@ -6,7 +6,8 @@ After=network.target
 Type=simple
 User=pfa-ldap
 Group=pfa-ldap
-ExecStart=/usr/local/bin/pfa-ldap-auth --db-dsn "keycloak:CHANGEME@tcp(localhost:3306)/postfixadmin" --base-dn "dc=example,dc=com"
+EnvironmentFile=/etc/default/pfa-ldap
+ExecStart=/usr/local/bin/pfa-ldap-auth --base-dn "dc=example,dc=com"
 
 Restart=on-failure
 RestartSec=10
