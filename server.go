@@ -35,7 +35,7 @@ type LDAPServer struct {
 var (
 	listenAddr     = flag.String("listen", "127.0.0.1:1389", "LDAP listen address (host:port).")
 	dbDriver       = flag.String("db-driver", "mysql", "SQL driver name (mysql or postgres).")
-	dbDSN          = flag.String("db-dsn", "", "Database DSN. Example MySQL: user:pass@tcp(localhost:3306)/postfixadmin")
+	dbDSN          = flag.String("db-dsn", "", "Database DSN. Example MySQL: user:pass@tcp(localhost:3306)/postfixadmin. Falls back to the PFA_LDAP_DB_DSN environment variable.")
 	passwordFormat = flag.String("password-format", "", "Force a password format (cleartext|md5|sha1|bcrypt). If empty, server tries to read password_format column (if available).")
 	baseDn         = flag.String("base-dn", "dc=domain,dc=example", "Base DN")
 	debugMode      = flag.String("debug", "false", "Debug mode")
@@ -319,7 +319,14 @@ func validateUsername(username string) bool {
 }
 
 func getDatabase() *sql.DB {
-	db, err := sql.Open(*dbDriver, *dbDSN)
+	dsn := *dbDSN
+	if dsn == "" {
+		dsn = os.Getenv("PFA_LDAP_DB_DSN")
+	}
+	if dsn == "" {
+		log.Fatal("no database DSN: set --db-dsn or PFA_LDAP_DB_DSN")
+	}
+	db, err := sql.Open(*dbDriver, dsn)
 	if err != nil {
 		panic(err.Error())
 	}
