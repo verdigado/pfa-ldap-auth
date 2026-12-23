@@ -17,7 +17,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	ldapclient "github.com/go-ldap/ldap/v3"
@@ -241,12 +243,12 @@ type Mailbox struct {
 	objectGUID string
 }
 
-type MailboxList struct {
-	UUID    string
-	Mailbox string
-}
-
-var mailboxMap []MailboxList
+// mailboxMap maps objectGUID → mailbox username. It is read and written from
+// concurrent request goroutines, so every access must hold mailboxMapMu.
+var (
+	mailboxMapMu sync.RWMutex
+	mailboxMap   = make(map[string]string)
+)
 
 var ldap_attributes_map = map[string]string{
 	"objectGUID": "objectGUID",
@@ -255,31 +257,51 @@ var ldap_attributes_map = map[string]string{
 }
 
 func addMailboxMapEntry(uuid, mailbox string) {
-	mailboxMap = append(mailboxMap, MailboxList{UUID: uuid, Mailbox: mailbox})
+	mailboxMapMu.Lock()
+	mailboxMap[uuid] = mailbox
+	mailboxMapMu.Unlock()
 }
 
+// getMailboxMapEntry resolves an objectGUID to a mailbox. Keycloak treats
+// objectGUID as a 16 byte binary value and therefore only sends the first 16
+// characters of the UUID string, so a prefix match is used when there is no
+// exact match.
 func getMailboxMapEntry(uuid string) (string, bool) {
-	for _, e := range mailboxMap {
-		if strings.HasPrefix(e.UUID, uuid) {
-			return e.Mailbox, true
+	mailboxMapMu.RLock()
+	defer mailboxMapMu.RUnlock()
+	if mailbox, ok := mailboxMap[uuid]; ok {
+		return mailbox, true
+	}
+	if uuid == "" {
+		return "", false
+	}
+	for u, mailbox := range mailboxMap {
+		if strings.HasPrefix(u, uuid) {
+			return mailbox, true
 		}
 	}
 	return "", false
 }
 
 func deleteMailboxMapEntry(uuid string) bool {
-	for i, e := range mailboxMap {
-		if e.UUID == uuid {
-			mailboxMap = append(mailboxMap[:i], mailboxMap[i+1:]...)
-			return true
-		}
+	mailboxMapMu.Lock()
+	defer mailboxMapMu.Unlock()
+	if _, ok := mailboxMap[uuid]; !ok {
+		return false
 	}
-	return false
+	delete(mailboxMap, uuid)
+	return true
+}
+
+func mailboxMapLen() int {
+	mailboxMapMu.RLock()
+	defer mailboxMapMu.RUnlock()
+	return len(mailboxMap)
 }
 
 func initializeObjectGuidCache(db *sql.DB) {
 	getDbMailboxes(db, "") // Initialize UUID Map
-	log.Printf("Length of objectGUID map: %d", len(mailboxMap))
+	log.Printf("Length of objectGUID map: %d", mailboxMapLen())
 }
 
 func initializeServer(db *sql.DB) ldap.Server {
@@ -289,9 +311,18 @@ func initializeServer(db *sql.DB) ldap.Server {
 	routes := ldap.NewRouteMux()
 	routes.Bind(srv.handleBind)
 	routes.Search(srv.handleSearch)
+	routes.Abandon(handleAbandon)
 	server.Handle(routes)
 	return *server
 }
+
+// handleAbandon ignores AbandonRequests. Without an explicit route the
+// library looks up the abandoned request in a per-connection map without
+// taking its lock, which races with requests being registered concurrently
+// and terminates the process with "fatal error: concurrent map read and map
+// write". It would also send a response, which RFC 4511 forbids for abandon.
+// The search handler does not support cancellation, so there is nothing to do.
+func handleAbandon(w ldap.ResponseWriter, m *ldap.Message) {}
 
 func main() {
 	flag.Parse()
@@ -305,7 +336,7 @@ func main() {
 	defer db.Close()
 	initializeObjectGuidCache(db)
 	server := initializeServer(db)
-	go server.ListenAndServe(string(*listenAddr))
+	go server.ListenAndServe(string(*listenAddr), withFramedListener)
 	ch := make(chan os.Signal)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
@@ -330,6 +361,10 @@ func getDatabase() *sql.DB {
 	if err != nil {
 		panic(err.Error())
 	}
+	// Recycle pooled connections before the database server or a firewall
+	// in between silently drops them, which would stall or fail a search.
+	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetConnMaxIdleTime(2 * time.Minute)
 	return db
 }
 
